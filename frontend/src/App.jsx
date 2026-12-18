@@ -1,16 +1,21 @@
-﻿
-import React, { useEffect, useRef, useState } from "react";
+﻿from pathlib import Path
+
+code = r'''import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
-function tempToColor(tempK, minK, maxK) {
-  const t = Math.max(
-    0,
-    Math.min(1, (tempK - minK) / (maxK - minK))
-  );
-
+function scalarToColor(val, minVal, maxVal, palette = "thermal") {
+  const range = maxVal - minVal || 1;
+  const t = Math.max(0, Math.min(1, (val - minVal) / range));
   const color = new THREE.Color();
-  color.setHSL((1.0 - t) * 0.66, 1.0, 0.5);
+
+  if (palette === "velocity") {
+    // Deep violet/blue -> cyan -> emerald/yellow.
+    color.setHSL(0.72 - t * 0.54, 0.95, 0.48);
+  } else {
+    // Blue -> cyan -> green -> yellow -> red.
+    color.setHSL((1 - t) * 0.66, 1, 0.5);
+  }
 
   return color;
 }
@@ -20,105 +25,156 @@ export default function App() {
   const meshRef = useRef(null);
 
   const [bladeData, setBladeData] = useState(null);
+  const [dataSource, setDataSource] = useState("Loading...");
+  const [loadError, setLoadError] = useState("");
   const [frameIndex, setFrameIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
   const [viewMode, setViewMode] = useState("surface");
+  const [fieldMode, setFieldMode] = useState("temperature");
   const [probeInfo, setProbeInfo] = useState(null);
 
-  // Load PINN prediction data
+  // Load Week 2 data when available; otherwise use Week 1 data.
   useEffect(() => {
-    fetch("/blade_week1_predictions.json")
-      .then((res) => res.json())
-      .then((data) => {
-        setBladeData(data);
-        setFrameIndex(data.metadata.timesteps_sec.length - 1);
-      })
-      .catch((err) =>
-        console.error("Failed to load PINN JSON:", err)
-      );
+    let cancelled = false;
+
+    async function loadDataset() {
+      try {
+        let data = null;
+        let source = "";
+
+        try {
+          const response = await fetch("/blade_week2_predictions.json");
+          if (response.ok) {
+            data = await response.json();
+            source = "Week 2 Coupled Navier-Stokes + Heat PINN";
+          }
+        } catch {
+          // Week 2 data is optional. Continue with the Week 1 fallback.
+        }
+
+        if (! data) {
+          const response = await fetch("/blade_week1_predictions.json");
+          if (!response.ok) {
+            throw new Error(
+              `Week 1 dataset request failed (${response.status})`
+            );
+          }
+
+          data = await response.json();
+          source = "Week 1 Thermal PINN + Boundary Layer Preview";
+
+          // Create preview airflow values if the Week 1 file has no velocity data.
+          if (!data.velocity_frames_ms) {
+            const velocityFrames = {};
+            const times = data?.metadata?.timesteps_sec ?? [];
+
+            times.forEach((time) => {
+              const key = Number(time).toFixed(1);
+              velocityFrames[key] = data.vertices.map((vertex) => {
+                const chordNorm = Math.max(
+                  0,
+                  Math.min(1, (vertex[0] + 1) / 2)
+                );
+                const spanFactor =
+                  0.85 + 0.15 * ((vertex[2] + 1) / 2);
+                const velocity =
+                  (18 + 95 * Math.sin(chordNorm * Math.PI * 0.85)) *
+                  spanFactor;
+
+                return Number(velocity.toFixed(2));
+              });
+            });
+
+            data.metadata.vel_min_ms = 0;
+            data.metadata.vel_max_ms = 120;
+            data.velocity_frames_ms = velocityFrames;
+          }
+        }
+
+        if (!data?.vertices?.length || !data?.metadata?.timesteps_sec?.length) {
+          throw new Error("The dataset is missing vertices or timesteps.");
+        }
+
+        if (!data.temperature_frames_K) {
+          throw new Error("The dataset is missing temperature_frames_K.");
+        }
+
+        if (!cancelled) {
+          setBladeData(data);
+          setDataSource(source);
+          setFrameIndex(data.metadata.timesteps_sec.length - 1);
+          setLoadError("");
+        }
+      } catch (error) {
+        console.error("Failed to load PINN dataset:", error);
+        if (!cancelled) {
+          setLoadError(error.message || "Unable to load the PINN dataset.");
+          setDataSource("Dataset unavailable");
+        }
+      }
+    }
+
+    loadDataset();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  // Animation timer
+  // Animate through the available time frames.
   useEffect(() => {
     if (!isPlaying || !bladeData) return;
 
     const totalFrames = bladeData.metadata.timesteps_sec.length;
+    if (totalFrames <= 1) return;
 
-    const interval = setInterval(() => {
-      setFrameIndex((prev) => (prev + 1) % totalFrames);
+    const interval = window.setInterval(() => {
+      setFrameIndex((previous) => (previous + 1) % totalFrames);
     }, 220);
 
-    return () => clearInterval(interval);
+    return () => window.clearInterval(interval);
   }, [isPlaying, bladeData]);
 
-  // Initialize Three.js scene
+  // Create the Three.js scene once the dataset has loaded.
   useEffect(() => {
     if (!bladeData || !mountRef.current) return;
 
     const container = mountRef.current;
-    const width = container.clientWidth;
-    const height = container.clientHeight;
+    const width = Math.max(container.clientWidth, 1);
+    const height = Math.max(container.clientHeight, 1);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x0b0f19);
 
-    const camera = new THREE.PerspectiveCamera(
-      45,
-      width / height,
-      0.1,
-      100
-    );
-
+    const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 100);
     camera.position.set(1.9, 1.35, 2.3);
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-    });
-
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setSize(width, height);
-    renderer.setPixelRatio(window.devicePixelRatio);
-
-    container.innerHTML = "";
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     container.appendChild(renderer.domElement);
 
-    const controls = new OrbitControls(
-      camera,
-      renderer.domElement
-    );
-
+    const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
 
     scene.add(new THREE.AmbientLight(0xffffff, 0.65));
 
-    const dirLight1 = new THREE.DirectionalLight(
-      0xffffff,
-      0.9
-    );
-
+    const dirLight1 = new THREE.DirectionalLight(0xffffff, 0.9);
     dirLight1.position.set(3, 5, 4);
     scene.add(dirLight1);
 
-    const dirLight2 = new THREE.DirectionalLight(
-      0x93c5fd,
-      0.4
-    );
-
+    const dirLight2 = new THREE.DirectionalLight(0x93c5fd, 0.4);
     dirLight2.position.set(-3, -2, -4);
     scene.add(dirLight2);
 
-    const grid = new THREE.GridHelper(
-      4,
-      20,
-      0x334155,
-      0x1e293b
-    );
-
+    const grid = new THREE.GridHelper(4, 20, 0x334155, 0x1e293b);
     grid.position.y = -0.5;
     scene.add(grid);
-
     scene.add(new THREE.AxesHelper(1.1));
 
-    [-0.6, 0.0, 0.6].forEach((zOffset) => {
+    // Leading-edge hot-gas inlet vectors.
+    const arrows = [];
+    [-0.65, -0.22, 0.22, 0.65].forEach((zOffset) => {
       const arrow = new THREE.ArrowHelper(
         new THREE.Vector3(1, 0, 0),
         new THREE.Vector3(-1.75, 0, zOffset),
@@ -127,53 +183,52 @@ export default function App() {
         0.14,
         0.09
       );
-
       scene.add(arrow);
+      arrows.push(arrow);
     });
 
     const { vertices, metadata } = bladeData;
-
     const nSpan = metadata.n_span || 40;
     const nChord = metadata.n_chord || 50;
 
     const positions = new Float32Array(vertices.length * 3);
     const colors = new Float32Array(vertices.length * 3);
 
-    vertices.forEach((v, i) => {
-      positions[i * 3] = v[0];
-      positions[i * 3 + 1] = v[1];
-      positions[i * 3 + 2] = v[2];
+    vertices.forEach((vertex, index) => {
+      positions[index * 3] = vertex[0];
+      positions[index * 3 + 1] = vertex[1];
+      positions[index * 3 + 2] = vertex[2];
     });
 
+    // Build triangles only for valid vertex indices.
     const indices = [];
-
-    for (let s = 0; s < nSpan - 1; s++) {
+    for (let span = 0; span < nSpan - 1; span++) {
       for (let side = 0; side < 2; side++) {
-        for (let c = 0; c < nChord - 1; c++) {
-          const row1 =
-            s * (2 * nChord) + side * nChord + c;
-
+        for (let chord = 0; chord < nChord - 1; chord++) {
+          const row1 = span * (2 * nChord) + side * nChord + chord;
           const row2 =
-            (s + 1) * (2 * nChord) + side * nChord + c;
+            (span + 1) * (2 * nChord) + side * nChord + chord;
 
-          indices.push(row1, row2, row1 + 1);
-          indices.push(row1 + 1, row2, row2 + 1);
+          if (
+            row1 + 1 < vertices.length &&
+            row2 + 1 < vertices.length
+          ) {
+            indices.push(row1, row2, row1 + 1);
+            indices.push(row1 + 1, row2, row2 + 1);
+          }
         }
       }
     }
 
     const geometry = new THREE.BufferGeometry();
-
     geometry.setAttribute(
       "position",
       new THREE.BufferAttribute(positions, 3)
     );
-
     geometry.setAttribute(
       "color",
       new THREE.BufferAttribute(colors, 3)
     );
-
     geometry.setIndex(indices);
     geometry.computeVertexNormals();
 
@@ -184,23 +239,14 @@ export default function App() {
       side: THREE.DoubleSide,
     });
 
-    const bladeMesh = new THREE.Mesh(
-      geometry,
-      surfaceMat
-    );
-
+    const bladeMesh = new THREE.Mesh(geometry, surfaceMat);
     scene.add(bladeMesh);
 
     const pointsMat = new THREE.PointsMaterial({
       size: 0.04,
       vertexColors: true,
     });
-
-    const bladePoints = new THREE.Points(
-      geometry,
-      pointsMat
-    );
-
+    const bladePoints = new THREE.Points(geometry, pointsMat);
     bladePoints.visible = false;
     scene.add(bladePoints);
 
@@ -209,38 +255,35 @@ export default function App() {
       surfaceMat,
       bladeMesh,
       bladePoints,
+      arrows,
+      currentTemps: null,
+      currentVels: null,
     };
 
-    // Virtual thermal probe
+    // Virtual thermal/fluid probe.
     const raycaster = new THREE.Raycaster();
     const mouse = new THREE.Vector2();
 
     const onMouseMove = (event) => {
-      const rect =
-        renderer.domElement.getBoundingClientRect();
-
-      mouse.x =
-        ((event.clientX - rect.left) / rect.width) * 2 - 1;
-
-      mouse.y =
-        -((event.clientY - rect.top) / rect.height) * 2 + 1;
+      const rect = renderer.domElement.getBoundingClientRect();
+      mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
       raycaster.setFromCamera(mouse, camera);
-
       const hits = raycaster.intersectObject(bladeMesh);
 
-      if (hits.length > 0) {
+      if (hits.length > 0 && hits[0].face) {
         const hit = hits[0];
-        const vIdx = hit.face.a;
+        const vertexIndex = hit.face.a;
+        const current = meshRef.current;
 
-        const currTemps = meshRef.current?.currentTemps;
-
-        if (currTemps) {
+        if (current?.currentTemps?.[vertexIndex] != null) {
           setProbeInfo({
             x: hit.point.x.toFixed(2),
             y: hit.point.y.toFixed(2),
             z: hit.point.z.toFixed(2),
-            tempK: currTemps[vIdx],
+            tempK: current.currentTemps[vertexIndex],
+            velMs: current.currentVels?.[vertexIndex] ?? 0,
           });
         }
       } else {
@@ -248,54 +291,30 @@ export default function App() {
       }
     };
 
-    renderer.domElement.addEventListener(
-      "mousemove",
-      onMouseMove
-    );
+    renderer.domElement.addEventListener("mousemove", onMouseMove);
 
-    // Render loop
-    let animId;
-
+    let animationId;
     const animate = () => {
-      animId = requestAnimationFrame(animate);
-
+      animationId = requestAnimationFrame(animate);
       controls.update();
       renderer.render(scene, camera);
     };
-
     animate();
 
-    // Resize handler
     const handleResize = () => {
-      if (!container) return;
-
-      camera.aspect =
-        container.clientWidth / container.clientHeight;
-
+      const newWidth = Math.max(container.clientWidth, 1);
+      const newHeight = Math.max(container.clientHeight, 1);
+      camera.aspect = newWidth / newHeight;
       camera.updateProjectionMatrix();
-
-      renderer.setSize(
-        container.clientWidth,
-        container.clientHeight
-      );
+      renderer.setSize(newWidth, newHeight);
     };
 
     window.addEventListener("resize", handleResize);
 
-    // Cleanup
     return () => {
-      cancelAnimationFrame(animId);
-
-      window.removeEventListener(
-        "resize",
-        handleResize
-      );
-
-      renderer.domElement.removeEventListener(
-        "mousemove",
-        onMouseMove
-      );
-
+      cancelAnimationFrame(animationId);
+      window.removeEventListener("resize", handleResize);
+      renderer.domElement.removeEventListener("mousemove", onMouseMove);
       controls.dispose();
       geometry.dispose();
       surfaceMat.dispose();
@@ -310,177 +329,79 @@ export default function App() {
     };
   }, [bladeData]);
 
-  // Update blade temperature colors
+  // Update vertex colors when time, field, or display mode changes.
   useEffect(() => {
     if (!bladeData || !meshRef.current) return;
 
-    const {
-      geometry,
-      surfaceMat,
-      bladeMesh,
-      bladePoints,
-    } = meshRef.current;
+    const { geometry, surfaceMat, bladeMesh, bladePoints } =
+      meshRef.current;
 
-    const timeKey =
-      bladeData.metadata.timesteps_sec[frameIndex].toFixed(1);
+    const time = bladeData.metadata.timesteps_sec[frameIndex];
+    if (time == null) return;
 
-    const temps =
-      bladeData.temperature_frames_K[timeKey];
+    const timeKey = Number(time).toFixed(1);
+    const temps = bladeData.temperature_frames_K?.[timeKey];
+    const vels = bladeData.velocity_frames_ms?.[timeKey];
 
     if (!temps) return;
 
     meshRef.current.currentTemps = temps;
+    meshRef.current.currentVels = vels || null;
 
-    const colorAttr = geometry.getAttribute("color");
+    // If velocity values are unavailable, retain temperature coloring.
+    const useVelocity = fieldMode === "velocity" && Array.isArray(vels);
+    const activeValues = useVelocity ? vels : temps;
+    const minVal = useVelocity
+      ? (bladeData.metadata.vel_min_ms ?? 0)
+      : (bladeData.metadata.temp_min_K ?? Math.min(...temps));
+    const maxVal = useVelocity
+      ? (bladeData.metadata.vel_max_ms ?? 120)
+      : (bladeData.metadata.temp_max_K ?? Math.max(...temps));
+    const palette = useVelocity ? "velocity" : "thermal";
 
-    for (let i = 0; i < temps.length; i++) {
-      const c = tempToColor(
-        temps[i],
-        bladeData.metadata.temp_min_K,
-        bladeData.metadata.temp_max_K
+    const colorAttribute = geometry.getAttribute("color");
+    const count = Math.min(activeValues.length, colorAttribute.count);
+
+    for (let index = 0; index < count; index++) {
+      const color = scalarToColor(
+        activeValues[index],
+        minVal,
+        maxVal,
+        palette
       );
-
-      colorAttr.setXYZ(i, c.r, c.g, c.b);
+      colorAttribute.setXYZ(index, color.r, color.g, color.b);
     }
 
-    colorAttr.needsUpdate = true;
+    colorAttribute.needsUpdate = true;
 
     bladeMesh.visible = viewMode !== "points";
     surfaceMat.wireframe = viewMode === "wireframe";
     bladePoints.visible = viewMode === "points";
-  }, [bladeData, frameIndex, viewMode]);
+  }, [bladeData, frameIndex, viewMode, fieldMode]);
 
-  // Timeline information
-  const timesteps =
-    bladeData?.metadata?.timesteps_sec || [];
-
+  const timesteps = bladeData?.metadata?.timesteps_sec ?? [];
   const currentTimeStr =
-    timesteps[frameIndex]?.toFixed(1) || "0.0";
+    timesteps[frameIndex] != null
+      ? Number(timesteps[frameIndex]).toFixed(1)
+      : "0.0";
 
-  // Virtual thermal probe HUD
-  const probeHud = probeInfo
-    ? React.createElement(
-        "div",
-        {
-          style: {
-            position: "absolute",
-            top: "16px",
-            left: "16px",
-            background: "rgba(15, 23, 42, 0.9)",
-            padding: "12px 16px",
-            borderRadius: "8px",
-            border: "1px solid #38bdf8",
-          },
-        },
-        React.createElement(
-          "div",
-          {
-            style: {
-              fontSize: "0.75rem",
-              color: "#38bdf8",
-              fontWeight: "bold",
-              marginBottom: "4px",
-            },
-          },
-          "VIRTUAL THERMAL PROBE"
-        ),
-        React.createElement(
-          "div",
-          {
-            style: {
-              fontSize: "1.2rem",
-              fontWeight: "bold",
-            },
-          },
-          `${probeInfo.tempK.toFixed(1)} K (${(
-            probeInfo.tempK - 273.15
-          ).toFixed(1)} °C)`
-        ),
-        React.createElement(
-          "div",
-          {
-            style: {
-              fontSize: "0.75rem",
-              color: "#cbd5e1",
-              marginTop: "4px",
-            },
-          },
-          `Coords: (${probeInfo.x}, ${probeInfo.y}, ${probeInfo.z})`
-        )
-      )
-    : null;
+  const isVelocityView = fieldMode === "velocity";
 
-  // Temperature legend HUD
-  const legendHud = React.createElement(
-    "div",
-    {
-      style: {
-        position: "absolute",
-        bottom: "20px",
-        right: "20px",
-        background: "rgba(15, 23, 42, 0.85)",
-        padding: "12px 16px",
-        borderRadius: "8px",
-        border: "1px solid #334155",
-      },
-    },
-    React.createElement(
-      "div",
-      {
-        style: {
-          fontSize: "0.8rem",
-          marginBottom: "6px",
-          fontWeight: "bold",
-        },
-      },
-      "Blade Surface Temp (K)"
-    ),
-    React.createElement("div", {
-      style: {
-        width: "180px",
-        height: "12px",
-        borderRadius: "4px",
-        background:
-          "linear-gradient(to right, #0044ff, #00ffff, #00ff00, #ffff00, #ff0000)",
-      },
-    }),
-    React.createElement(
-      "div",
-      {
-        style: {
-          display: "flex",
-          justifyContent: "space-between",
-          fontSize: "0.75rem",
-          marginTop: "4px",
-          color: "#cbd5e1",
-        },
-      },
-      React.createElement("span", null, "300 K"),
-      React.createElement("span", null, "750 K"),
-      React.createElement("span", null, "1200 K")
-    )
-  );
-
-  // Main UI
-  return React.createElement(
-    "div",
-    {
-      style: {
+  return (
+    <div
+      style={{
         width: "100vw",
         height: "100vh",
         display: "flex",
         flexDirection: "column",
+        overflow: "hidden",
         background: "#0b0f19",
         color: "#f8fafc",
         fontFamily: "sans-serif",
-      },
-    },
-
-    // Header
-    React.createElement(
-      "header",
-      {
-        style: {
+      }}
+    >
+      <header
+        style={{
           padding: "12px 24px",
           borderBottom: "1px solid #1e293b",
           display: "flex",
@@ -488,174 +409,245 @@ export default function App() {
           alignItems: "center",
           flexWrap: "wrap",
           gap: "12px",
-        },
-      },
+        }}
+      >
+        <div>
+          <h2 style={{ margin: 0, fontSize: "1.1rem" }}>
+            AeroTwin — Coupled Thermo-Fluid 3D Digital Twin
+          </h2>
+          <span style={{ fontSize: "0.8rem", color: "#94a3b8" }}>
+            {dataSource} •{" "}
+            {bladeData
+              ? `${bladeData.metadata.num_vertices ?? bladeData.vertices.length} Nodes`
+              : "Loading..."}
+          </span>
+          {loadError && (
+            <div style={{ color: "#fca5a5", fontSize: "0.8rem", marginTop: 4 }}>
+              {loadError}
+            </div>
+          )}
+        </div>
 
-      // Title and information
-      React.createElement(
-        "div",
-        null,
-        React.createElement(
-          "h2",
-          {
-            style: {
-              margin: 0,
-              fontSize: "1.1rem",
-            },
-          },
-          "AeroTwin — 3D Turbine Blade Thermal Digital Twin"
-        ),
-        React.createElement(
-          "span",
-          {
-            style: {
-              fontSize: "0.8rem",
-              color: "#94a3b8",
-            },
-          },
-          `PINN 3D Heat Solver • ${
-            bladeData
-              ? bladeData.metadata.num_vertices + " Nodes"
-              : "Loading..."
-          } • Hover blade to inspect temperature`
-        )
-      ),
-
-      // Controls
-      React.createElement(
-        "div",
-        {
-          style: {
+        <div
+          style={{
             display: "flex",
             alignItems: "center",
-            gap: "14px",
-          },
-        },
-
-        // View mode buttons
-        React.createElement(
-          "div",
-          {
-            style: {
+            gap: "12px",
+            flexWrap: "wrap",
+          }}
+        >
+          <div
+            style={{
               display: "flex",
               background: "#1e293b",
               borderRadius: "6px",
               padding: "2px",
               border: "1px solid #334155",
-            },
-          },
+            }}
+          >
+            {[
+              { id: "temperature", label: "Temp (K)" },
+              { id: "velocity", label: "Velocity (m/s)" },
+            ].map((field) => (
+              <button
+                key={field.id}
+                onClick={() => setFieldMode(field.id)}
+                style={{
+                  padding: "5px 10px",
+                  borderRadius: "4px",
+                  border: "none",
+                  cursor: "pointer",
+                  fontSize: "0.8rem",
+                  fontWeight: "bold",
+                  background:
+                    fieldMode === field.id ? "#0ea5e9" : "transparent",
+                  color: fieldMode === field.id ? "#fff" : "#94a3b8",
+                }}
+              >
+                {field.label}
+              </button>
+            ))}
+          </div>
 
-          ["surface", "wireframe", "points"].map((mode) =>
-            React.createElement(
-              "button",
-              {
-                key: mode,
-                onClick: () => setViewMode(mode),
-                style: {
+          <div
+            style={{
+              display: "flex",
+              background: "#1e293b",
+              borderRadius: "6px",
+              padding: "2px",
+              border: "1px solid #334155",
+            }}
+          >
+            {["surface", "wireframe", "points"].map((mode) => (
+              <button
+                key={mode}
+                onClick={() => setViewMode(mode)}
+                style={{
                   padding: "5px 10px",
                   borderRadius: "4px",
                   border: "none",
                   cursor: "pointer",
                   fontSize: "0.8rem",
                   textTransform: "capitalize",
-                  background:
-                    viewMode === mode
-                      ? "#3b82f6"
-                      : "transparent",
-                  color:
-                    viewMode === mode
-                      ? "#fff"
-                      : "#94a3b8",
-                },
-              },
-              mode
-            )
-          )
-        ),
+                  background: viewMode === mode ? "#3b82f6" : "transparent",
+                  color: viewMode === mode ? "#fff" : "#94a3b8",
+                }}
+              >
+                {mode}
+              </button>
+            ))}
+          </div>
 
-        // Play / Pause button
-        React.createElement(
-          "button",
-          {
-            onClick: () => setIsPlaying(!isPlaying),
-            style: {
+          <button
+            onClick={() => setIsPlaying((playing) => !playing)}
+            disabled={!bladeData || timesteps.length <= 1}
+            style={{
               padding: "6px 14px",
               borderRadius: "6px",
               border: "none",
               cursor: "pointer",
               fontWeight: "bold",
-              background: isPlaying
-                ? "#ef4444"
-                : "#10b981",
+              background: isPlaying ? "#ef4444" : "#10b981",
               color: "#fff",
-            },
-          },
-          isPlaying ? "Pause" : "Play"
-        ),
+            }}
+          >
+            {isPlaying ? "Pause" : "Play"}
+          </button>
 
-        // Timeline slider
-        React.createElement(
-          "div",
-          {
-            style: {
-              display: "flex",
-              alignItems: "center",
-              gap: "8px",
-            },
-          },
-
-          React.createElement("input", {
-            type: "range",
-            min: 0,
-            max: Math.max(0, timesteps.length - 1),
-            value: frameIndex,
-            disabled: !bladeData,
-            onChange: (e) => {
-              setIsPlaying(false);
-              setFrameIndex(Number(e.target.value));
-            },
-            style: {
-              width: "130px",
-              cursor: "pointer",
-            },
-          }),
-
-          React.createElement(
-            "span",
-            {
-              style: {
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <input
+              type="range"
+              min="0"
+              max={Math.max(0, timesteps.length - 1)}
+              value={Math.min(frameIndex, Math.max(0, timesteps.length - 1))}
+              disabled={!bladeData}
+              onChange={(event) => {
+                setIsPlaying(false);
+                setFrameIndex(Number(event.target.value));
+              }}
+              style={{ width: "120px", cursor: "pointer" }}
+            />
+            <span
+              style={{
                 fontSize: "0.9rem",
                 fontWeight: "bold",
                 minWidth: "48px",
-              },
-            },
-            `${currentTimeStr} s`
-          )
-        )
-      )
-    ),
+              }}
+            >
+              {currentTimeStr} s
+            </span>
+          </div>
+        </div>
+      </header>
 
-    // 3D Viewer
-    React.createElement(
-      "div",
-      {
-        style: {
-          position: "relative",
-          flex: 1,
-          minHeight: 0,
-        },
-      },
+      <div style={{ position: "relative", flex: 1, minHeight: 0 }}>
+        <div
+          ref={mountRef}
+          style={{ width: "100%", height: "100%" }}
+        />
 
-      React.createElement("div", {
-        ref: mountRef,
-        style: {
-          width: "100%",
-          height: "100%",
-        },
-      }),
+        {probeInfo && (
+          <div
+            style={{
+              position: "absolute",
+              top: "16px",
+              left: "16px",
+              background: "rgba(15, 23, 42, 0.92)",
+              padding: "12px 16px",
+              borderRadius: "8px",
+              border: "1px solid #38bdf8",
+              pointerEvents: "none",
+            }}
+          >
+            <div
+              style={{
+                fontSize: "0.75rem",
+                color: "#38bdf8",
+                fontWeight: "bold",
+                marginBottom: "4px",
+              }}
+            >
+              DUAL THERMO-FLUID PROBE
+            </div>
+            <div style={{ fontSize: "1.1rem", fontWeight: "bold" }}>
+              Temp: {probeInfo.tempK.toFixed(1)} K (
+              {(probeInfo.tempK - 273.15).toFixed(1)} °C)
+            </div>
+            <div
+              style={{
+                fontSize: "0.95rem",
+                fontWeight: "bold",
+                color: "#34d399",
+                marginTop: "2px",
+              }}
+            >
+              Flow Velocity: {probeInfo.velMs.toFixed(1)} m/s
+            </div>
+            <div
+              style={{
+                fontSize: "0.75rem",
+                color: "#cbd5e1",
+                marginTop: "4px",
+              }}
+            >
+              Coords: ({probeInfo.x}, {probeInfo.y}, {probeInfo.z})
+            </div>
+          </div>
+        )}
 
-      probeHud,
-      legendHud
-    )
+        <div
+          style={{
+            position: "absolute",
+            bottom: "20px",
+            right: "20px",
+            background: "rgba(15, 23, 42, 0.88)",
+            padding: "12px 16px",
+            borderRadius: "8px",
+            border: "1px solid #334155",
+            pointerEvents: "none",
+          }}
+        >
+          <div
+            style={{
+              fontSize: "0.8rem",
+              marginBottom: "6px",
+              fontWeight: "bold",
+            }}
+          >
+            {isVelocityView
+              ? "Boundary Airflow Speed (m/s)"
+              : "Blade Surface Temp (K)"}
+          </div>
+          <div
+            style={{
+              width: "190px",
+              height: "12px",
+              borderRadius: "4px",
+              background: isVelocityView
+                ? "linear-gradient(to right, #4f46e5, #06b6d4, #10b981, #eab308)"
+                : "linear-gradient(to right, #0044ff, #00ffff, #00ff00, #ffff00, #ff0000)",
+            }}
+          />
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              fontSize: "0.75rem",
+              marginTop: "4px",
+              color: "#cbd5e1",
+            }}
+          >
+            <span>{isVelocityView ? "0 m/s" : "300 K"}</span>
+            <span>{isVelocityView ? "60 m/s" : "750 K"}</span>
+            <span>{isVelocityView ? "120 m/s" : "1200 K"}</span>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
+'''
+
+path = Path("/mnt/data/App.jsx")
+path.write_text(code, encoding="utf-8")
+print(f"Created {path} ({len(code.splitlines())} lines)")``
