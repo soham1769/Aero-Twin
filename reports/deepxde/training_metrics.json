@@ -1,0 +1,11 @@
+{
+  "backend": "pytorch",
+  "iterations": 2500,
+  "training_seconds": 1480.03,
+  "mean_absolute_pde_residual_sample": 0.14694087207317352,
+  "blade_surface_points": 4000,
+  "hot_constraint_points_before_time_expansion": 901,
+  "root_constraint_points_before_time_expansion": 100,
+  "alpha_dimensionless": 0.08,
+  "note": "Bounding-box PDE surrogate with generated blade-surface point constraints; not CAD-conformal."
+}
