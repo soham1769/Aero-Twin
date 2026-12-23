@@ -14,10 +14,13 @@ export default function App() {
 
     loadPredictions()
       .then((result) => {
-        if (active) setData(result);
+        if (active) {
+          setData(result);
+          setFrameIndex(0);
+        }
       })
       .catch((err) => {
-        if (active) setError(err.message);
+        if (active) setError(err.message || "Failed to load predictions.");
       });
 
     return () => {
@@ -26,11 +29,16 @@ export default function App() {
   }, []);
 
   const frameKeys = data?.frameKeys ?? [];
-  const currentTime = frameKeys[frameIndex];
+  const safeFrameIndex = Math.min(
+    frameIndex,
+    Math.max(0, frameKeys.length - 1)
+  );
+  const currentTime = frameKeys[safeFrameIndex];
 
   const temperatures = useMemo(() => {
     if (!data || currentTime === undefined) return [];
-    return data.temperatureFrames[currentTime];
+
+    return data.temperatureFrames?.[currentTime] ?? [];
   }, [data, currentTime]);
 
   const stats = useMemo(() => {
@@ -63,6 +71,15 @@ export default function App() {
       <main className="status-screen">
         <h1>Aero-Twin</h1>
         <p>Loading DeepXDE temperature predictions...</p>
+      </main>
+    );
+  }
+
+  if (!stats || !frameKeys.length) {
+    return (
+      <main className="status-screen">
+        <h1>Aero-Twin</h1>
+        <p>No valid temperature frames found in the prediction data.</p>
       </main>
     );
   }
@@ -136,8 +153,10 @@ export default function App() {
           min="0"
           max={frameKeys.length - 1}
           step="1"
-          value={frameIndex}
-          onChange={(event) => setFrameIndex(Number(event.target.value))}
+          value={safeFrameIndex}
+          onChange={(event) =>
+            setFrameIndex(Number(event.target.value))
+          }
         />
 
         <div className="timeline-labels">
@@ -148,7 +167,7 @@ export default function App() {
 
       <footer className="dashboard-footer">
         <p>
-          Model: {data.metadata.model ?? "DeepXDE thermal PINN"}
+          Model: {data.metadata?.model ?? "DeepXDE thermal PINN"}
         </p>
         <p>
           Illustrative bounding-box surrogate; not a CAD-conformal blade
